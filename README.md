@@ -160,7 +160,7 @@ instance, err := fm.Get(ctx, id)
 ```
 
 ### Join
-Reserve a seat on an existing Game Session and retrieve the corresponding Player Session needed for a client to connect to it:
+Create a Player Session on an existing Game Session, which reserves a seat on it, and retrieve the Player Session needed for a client to connect to it. `Join` fails if the Game Session isn't stored in Nakama or, when [heartbeat tracking](#heartbeats) is enabled, has stopped sending heartbeats. GameLift rejects the Player Sessions if the Game Session is full:
 ```go
 id := "<game session ARN>"
 userIds := []string{userId}
@@ -170,12 +170,10 @@ metadata := map[string]string{
 joinInfo, err := fm.Join(ctx, id string, userIds []string, metadata map[string]string)
 ```
 
-### Seat reservations
-Nakama is the source of truth for a Game Session's `player_count`. It counts the Player Sessions connected to the Game Session, as reported by the [Update RPC](#update-rpc), plus the seats reserved for Player Sessions that haven't connected yet.
+### Player counts
+A Game Session's `player_count` in Nakama is the number of connected users it last reported with the [Update RPC](#update-rpc), plus the users that joined with `Join` but haven't been reported as connected yet. A joined user stops being counted separately once the Game Session reports it in `connected_user_ids`, or after 60 seconds otherwise. A Game Session created by a fulfilled placement starts with its placed players.
 
-A seat is reserved for each Player Session created by a successful `Join`, and for each placed Player Session when a placement created with `Create` is fulfilled. A reserved seat becomes a connected seat when its Player Session is reported as connected, and is released after 1 minute otherwise, matching the fixed time GameLift waits for a reserved Player Session to be accepted.
-
-Expired reservations are released on the next write to the Game Session, or by the background sync worker, so a Game Session may appear fuller than it is until then. Game Sessions that invoke the Update RPC as a [heartbeat](#heartbeats) at an interval of at most 1 minute release them promptly.
+Seats are reserved and enforced by GameLift: a Player Session holds a seat from its creation until the Game Session accepts it with the Server SDK's `AcceptPlayerSession`, or for 60 seconds if it isn't accepted. Since the Game Session only reports connected players, Nakama's `player_count` can be lower than GameLift's while Player Sessions are pending, so `List` can return a Game Session on which `Join` then fails as it's full.
 
 ### Delete
 Delete should be used to remove an InstanceInfo data of a Game Session that was terminated on GameLift:
@@ -301,18 +299,20 @@ The RPC IDs can be retrieved from the Game Session's JSON-encoded [Game Session 
 * `nakama_gamelift_delete_rpc_id`
 
 ### Namespace
-The RPC IDs are namespaced with the `gamelift_<namespace>` prefix, where `<namespace>` is the name the Fleet Manager was registered with using `RegisterFleetManagerByName()`. If the Fleet Manager was registered with `RegisterFleetManager()`, the namespace is empty and the prefix is simply `gamelift_`. RPC IDs are always lowercase, so a Fleet Manager registered as `EU` exposes `gamelift_eu_update_instance_info`.
+The RPC IDs are namespaced with the `gamelift_<namespace>` prefix, where `<namespace>` is the name the Fleet Manager was registered with using `RegisterFleetManagerByName()`. If the Fleet Manager was registered with `RegisterFleetManager()`, the namespace is empty and the prefix is simply `gamelift_`. For backwards compatibility with earlier versions, a Fleet Manager with an empty namespace also exposes the RPCs under their unprefixed IDs, `update_instance_info` and `delete_instance_info`. RPC IDs are always lowercase, so a Fleet Manager registered as `EU` exposes `gamelift_eu_update_instance_info`.
 
 ### Update RPC
 * RpcId: `gamelift_<namespace>_update_instance_info`
 
-This RPC should be invoked any time a player connects or disconnects from the Game Session, and periodically as a [heartbeat](#heartbeats), passing the IDs of all the Player Sessions currently connected to it in `player_session_ids`. These are the Player Session IDs the Game Session accepts with the Server SDK's `AcceptPlayerSession` when clients connect, so no further GameLift calls are needed. Nakama maps the [seats it reserved](#seat-reservations) back to their users, while Player Sessions that weren't created through Nakama are counted as connected players without a known user.
+This RPC should be invoked any time a player connects or disconnects from the Game Session, and periodically as a [heartbeat](#heartbeats), passing the Nakama user IDs of all the players currently connected to it in `connected_user_ids`. These are the player IDs of the Player Sessions created by `Join`, which the Game Session gets from the Server SDK when it accepts them. The Game Session's [player count](#player-counts) is set to the number of connected users, plus the users that joined but aren't connected yet. If `connected_user_ids` isn't set, the player count is left unchanged.
 
-A player's seat is released as soon as its Player Session is missing from `player_session_ids`, but GameLift only frees it when the Game Session calls the Server SDK's `RemovePlayerSession`. Game Sessions must call it when a player disconnects, otherwise GameLift may reject new Player Sessions as the Game Session is full while Nakama lists it as having room.
+The deprecated `player_count` field is still accepted when `connected_user_ids` isn't set. Since the connected users aren't known, joined users are counted separately until they expire.
 
-Since each update replaces the connected Player Sessions, updates applied out of order would overwrite the current ones with outdated ones. To prevent this, Game Sessions should set `seq` to a number that increases with every update, such as a counter or the current time in milliseconds. The connected Player Sessions of an update whose `seq` isn't greater than the last applied one are ignored, while its metadata is still applied. Updates without `seq` are always applied.
+Start invoking the RPC, including heartbeats, only after the Game Session has called the Server SDK's `ActivateGameSession`. Until then GameLift reports it as `ACTIVATING`, and updates may be ignored as the Game Session isn't active yet.
 
-The deprecated `player_count` field is still accepted when `player_session_ids` isn't set. Since the connected Player Sessions aren't known, it releases all the Game Session's seat reservations.
+The RPC only returns an error for invalid requests. Other failures, such as a Game Session that isn't active, are logged by Nakama and not returned, as the next update supersedes the failed one.
+
+GameLift only frees a player's seat when the Game Session calls the Server SDK's `RemovePlayerSession`. Game Sessions must call it when a player disconnects, otherwise GameLift may reject new Player Sessions as the Game Session is full while Nakama lists it as having room.
 
 It can also be used to update a Game Session's `GameSessionName`, `GameSessionData` or `GameProperties`. Updating these metadata fields allow the filtering of Game Sessions in the `List` function based on the properties values.
 Each of metadata's expected keys are optional, and only if any is present with a value will it overwrite the current value in the Nakama Storage Index.
@@ -321,8 +321,7 @@ The expected RPC payload is the following:
 ```json
 {
   "id": "<Game Session ARN>",
-  "seq": 42,
-  "player_session_ids": ["<player session id>", "<player session id>"],
+  "connected_user_ids": ["<user id>", "<user id>"],
   "metadata": {
     "GameSessionData": "<game_session_data>",
     "GameSessionName": "<game_session_name>",
@@ -335,9 +334,9 @@ The expected RPC payload is the following:
 ```
 
 #### Heartbeats
-Invoking the Update RPC periodically, in addition to when players connect or disconnect, corrects any drift in the Game Session's `player_count`, for instance from a missed or failed update, within one interval. It also releases expired seat reservations promptly. An interval of 30 to 60 seconds is recommended. Heartbeats don't need to include metadata, and heartbeats that don't change anything aren't written to storage.
+Invoking the Update RPC periodically, in addition to when players connect or disconnect, corrects any drift in the Game Session's `player_count`, for instance from a missed or failed update, within one interval. An interval of 30 to 60 seconds is recommended. Heartbeats don't need to include metadata.
 
-Heartbeat tracking can be enabled with the `WithHeartbeatTimeout` option. `List` queries then exclude Game Sessions that haven't invoked the Update RPC within the timeout, such as unresponsive Game Sessions that GameLift hasn't terminated yet. The timeout should be at least 3 times the heartbeat interval. Game Sessions stored before heartbeat tracking was enabled remain listed until their next update.
+Heartbeat tracking can be enabled with the `WithHeartbeatTimeout` option. `List` queries then exclude Game Sessions that haven't invoked the Update RPC within the timeout, and `Join` rejects them, such as unresponsive Game Sessions that GameLift hasn't terminated yet. The timeout should be at least 3 times the heartbeat interval.
 
 > **Warning:** Only enable heartbeat tracking once every game server build running in the fleet invokes the Update RPC periodically. Game Sessions that only invoke it when players connect or disconnect are excluded from `List` queries after the timeout whenever no player connects or disconnects within it, including empty Game Sessions waiting for their first player, and are only listed again on their next update.
 

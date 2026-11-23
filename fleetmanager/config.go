@@ -15,11 +15,6 @@ const (
 	defaultSqsMessageBatchSize   = 10
 	defaultSqsWorkers            = 1
 	defaultIndexMaxEntries       = 1_000_000
-
-	// reservationTimeout is how long a reserved seat counts towards a game session's player count until the user
-	// connects to it. It matches GameLift's fixed 60s timeout for a reserved player session to be accepted, so it
-	// isn't configurable.
-	reservationTimeout = time.Minute
 )
 
 // AwsConfig holds the AWS settings required by the GameLift fleet manager.
@@ -39,7 +34,6 @@ type config struct {
 	httpRequestTimeout    time.Duration
 	httpDialerTimeout     time.Duration
 	placementTimeout      time.Duration
-	reservationTimeout    time.Duration
 	heartbeatTimeout      time.Duration
 	sqsVisibilityTimeout  time.Duration
 	sqsWaitTime           time.Duration
@@ -56,7 +50,6 @@ func newConfig(awsCfg AwsConfig, nakamaNode string, opts ...Option) *config {
 		httpRequestTimeout:    defaultHttpRequestTimeout,
 		httpDialerTimeout:     defaultHttpDialerTimeout,
 		placementTimeout:      defaultPlacementTimeout,
-		reservationTimeout:    reservationTimeout,
 		sqsVisibilityTimeout:  defaultSqsVisibilityTimeout,
 		sqsWaitTime:           defaultSqsWaitTime,
 		sqsMessageBatchSize:   defaultSqsMessageBatchSize,

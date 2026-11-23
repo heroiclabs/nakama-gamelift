@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -21,9 +20,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/gamelift"
 	gltypes "github.com/aws/aws-sdk-go-v2/service/gamelift/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
-	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/heroiclabs/nakama-common/api"
 	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+// Legacy RPC IDs used before RPC IDs were namespaced. They're also registered when the namespace is empty, so that game
+// sessions built against earlier versions keep working.
+const (
+	RpcIdUpdateInstanceInfoLegacy = "update_instance_info"
+	RpcIdDeleteInstanceInfoLegacy = "delete_instance_info"
 )
 
 var (
@@ -33,11 +38,11 @@ var (
 		}
 		return "gamelift_" + namespace + "_instances_idx"
 	}
+
 	StorageGameLiftInstancesCollection = func(namespace string) string {
 		if namespace == "" {
 			return "gamelift_instances"
 		}
-
 		return "gamelift_" + namespace + "_instances"
 	}
 )
@@ -54,13 +59,6 @@ const (
 // by List queries.
 const GameSessionStatusPlaced = "PLACED"
 
-const (
-	// storageWriteMaxRetries is the max number of retries of a versioned game session storage write.
-	storageWriteMaxRetries = 10
-	// syncWriteBatchSize is the max number of game sessions written per storage transaction by the sync worker.
-	syncWriteBatchSize = 100
-)
-
 // RPC IDs are lowercased to match how Nakama registers and resolves them.
 var (
 	RpcIdUpdateInstanceInfo = func(namespace string) string {
@@ -69,6 +67,7 @@ var (
 		}
 		return strings.ToLower("gamelift_" + namespace + "_update_instance_info")
 	}
+
 	RpcIdDeleteInstanceInfo = func(namespace string) string {
 		if namespace == "" {
 			return "gamelift_delete_instance_info"
@@ -155,6 +154,14 @@ func (fm *GameLiftFleetManager) Init(initializer runtime.Initializer, nk runtime
 	// Refer to the documentation for more information.
 	if err := initializer.RegisterRpc(RpcIdDeleteInstanceInfo(fm.namespace), fm.DeleteInstanceInfo); err != nil {
 		return err
+	}
+	if fm.namespace == "" {
+		if err := initializer.RegisterRpc(RpcIdUpdateInstanceInfoLegacy, fm.UpdateInstanceInfo); err != nil {
+			return err
+		}
+		if err := initializer.RegisterRpc(RpcIdDeleteInstanceInfoLegacy, fm.DeleteInstanceInfo); err != nil {
+			return err
+		}
 	}
 
 	// Initialise sqs background consumers here as they depend on the callbackHandler
@@ -280,7 +287,7 @@ func (fm *GameLiftFleetManager) Create(ctx context.Context, maxPlayers int, user
 	}
 
 	// Store the placement inputs before starting the placement so that the fulfilled event handler can build the
-	// instance info without having to call GameLift, regardless of which node consumes the event.
+	// instance info metadata without having to call GameLift's DescribeGameSession, which can be rate-limited.
 	if err := fm.writeStoragePlacement(ctx, &runtime.InstanceInfo{
 		Id:             placementId,
 		ConnectionInfo: nil,
@@ -341,51 +348,84 @@ func (fm *GameLiftFleetManager) Create(ctx context.Context, maxPlayers int, user
 	return createMetadata, nil
 }
 
-func (fm *GameLiftFleetManager) Get(ctx context.Context, id string) (instance *runtime.InstanceInfo, err error) {
-	params := &gamelift.DescribeGameSessionsInput{
-		GameSessionId: &id,
-		Limit:         aws.Int32(1),
+// Get fetches a GameLift session from GameLift and returns its instance info.
+func (fm *GameLiftFleetManager) Get(ctx context.Context, id string) (*runtime.InstanceInfo, error) {
+	if id == "" {
+		return nil, ErrInvalidInput
+	}
+	if _, err := InstanceIdToStorageKey(id); err != nil {
+		return nil, ErrInvalidInput
+	}
+	storageInfo, err := fm.get(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrGameSessionNotFound) {
+			return nil, ErrGameSessionNotFound
+		}
+		fm.logger.WithField("error", err.Error()).Error("failed to get gamelift game session instance info")
+		return nil, ErrInternalError
 	}
 
-	out, err := fm.glService.DescribeGameSessions(ctx, params)
+	if storageInfo == nil {
+		return nil, ErrGameSessionNotFound
+	}
+
+	return storageInfo.InstanceInfo, nil
+}
+
+// describeGameSession fetches a game session from GameLift. It returns ErrGameSessionNotFound if it doesn't exist.
+func (fm *GameLiftFleetManager) describeGameSession(ctx context.Context, id string) (*gltypes.GameSession, error) {
+	out, err := fm.glService.DescribeGameSessions(ctx, &gamelift.DescribeGameSessionsInput{
+		GameSessionId: aws.String(id),
+		Limit:         aws.Int32(1),
+	})
 	if err != nil {
 		fm.nk.MetricsCounterAdd("gamelift_api_errors", map[string]string{"operation": "DescribeGameSessions"}, 1)
 		return nil, err
 	}
 
-	if len(out.GameSessions) == 0 {
-		return nil, runtime.NewError(fmt.Sprintf("game session with id: %q not found", id), 5)
+	if len(out.GameSessions) < 1 {
+		return nil, ErrGameSessionNotFound
 	}
 
-	gs := out.GameSessions[0]
+	return &out.GameSessions[0], nil
+}
 
-	instance = NewInstanceInfo(gs)
+func (fm *GameLiftFleetManager) get(ctx context.Context, id string) (*storageInstanceInfo, error) {
+	infos, err := fm.getDbGameSessions(ctx, []string{id})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get gamelift game session instance info from storage: %s", err.Error())
+	}
 
-	switch gs.Status {
-	case gltypes.GameSessionStatusActive:
-		merged, err := fm.syncStorageGameSessions(ctx, []*runtime.InstanceInfo{instance})
+	if len(infos) == 0 {
+		gs, err := fm.describeGameSession(ctx, id)
 		if err != nil {
-			return nil, errors.New("failed to update gamelift game session instance info")
+			return nil, err
 		}
-		instance = merged[0]
-	case gltypes.GameSessionStatusTerminated, gltypes.GameSessionStatusTerminating, gltypes.GameSessionStatusError:
-		if err = fm.deleteStorageGameSessions(ctx, []string{id}); err != nil {
-			return nil, errors.New("failed to delete gamelift game session instance info")
+
+		info := newStorageInstanceInfo(*gs)
+		info.heartbeat(time.Now(), fm.cfg.heartbeatTimeout)
+		switch gs.Status {
+		case gltypes.GameSessionStatusActive:
+			if err = fm.updateStorageGameSessions(ctx, []*storageInstanceInfo{info}); err != nil {
+				return nil, fmt.Errorf("failed to update gamelift game session instance info to storage: %s", err.Error())
+			}
+			return info, nil
+		case gltypes.GameSessionStatusTerminated, gltypes.GameSessionStatusTerminating, gltypes.GameSessionStatusError:
+			if err = fm.deleteStorageGameSessions(ctx, []string{id}); err != nil {
+				fm.logger.WithField("error", err.Error()).Error("failed to delete gamelift game session instance info")
+			}
 		}
+		return nil, nil
 	}
 
-	return instance, nil
+	return infos[0], nil
 }
 
 func (fm *GameLiftFleetManager) List(ctx context.Context, query string, limit int, prevCursor string) (list []*runtime.InstanceInfo, nextCursor string, err error) {
 	if query == "" {
 		var instances []*runtime.InstanceInfo
-		instances, nextCursor, err = fm.listGameLiftGameSessions(ctx, prevCursor)
+		instances, nextCursor, err = fm.searchGameLiftGameSessions(ctx, prevCursor)
 		if err != nil {
-			return nil, "", err
-		}
-
-		if instances, err = fm.syncStorageGameSessions(ctx, instances); err != nil {
 			return nil, "", err
 		}
 
@@ -417,7 +457,7 @@ func (fm *GameLiftFleetManager) List(ctx context.Context, query string, limit in
 	return results, nextCursor, nil
 }
 
-func (fm *GameLiftFleetManager) listGameLiftGameSessions(ctx context.Context, cursor string) ([]*runtime.InstanceInfo, string, error) {
+func (fm *GameLiftFleetManager) searchGameLiftGameSessions(ctx context.Context, cursor string) ([]*runtime.InstanceInfo, string, error) {
 	params := &gamelift.SearchGameSessionsInput{
 		AliasId:        aws.String(fm.cfg.aws.FleetAlias),
 		Limit:          aws.Int32(int32(20)), // max API limit is 20
@@ -473,244 +513,135 @@ func (fm *GameLiftFleetManager) listDbGameSessions(ctx context.Context) ([]*runt
 	return instances, nil
 }
 
-func (fm *GameLiftFleetManager) getDbGameSession(ctx context.Context, id string) (*runtime.InstanceInfo, error) {
-	key, err := InstanceIdToStorageKey(id)
-	if err != nil {
-		return nil, err
-	}
-	objects, err := fm.nk.StorageRead(ctx, []*runtime.StorageRead{{
-		Collection: StorageGameLiftInstancesCollection(fm.namespace),
-		Key:        key,
-	}})
-	if err != nil {
-		return nil, err
-	}
-
-	if len(objects) == 0 {
-		return nil, nil
-	}
-
-	obj := objects[0]
-
-	var instance *runtime.InstanceInfo
-	if err = json.Unmarshal([]byte(obj.Value), &instance); err != nil {
-		return nil, err
-	}
-
-	return instance, nil
-}
-
-// storagePlayerSession is a seat taken on a game session by a player session, either reserved or connected.
-type storagePlayerSession struct {
-	UserId    string    `json:"user_id,omitempty"` // Empty if the player session wasn't created through Nakama.
-	Connected bool      `json:"connected"`
-	Expiry    time.Time `json:"expiry"` // When the seat is released if the player hasn't connected.
-}
-
-// storageInstanceInfo is the storage value of a game session. Nakama is the source of truth for its player count,
-// which is made up of the player sessions connected to the game session and the seats reserved for player sessions
-// that haven't connected yet. The extra fields aren't indexed and are ignored when the value is unmarshalled into an
-// InstanceInfo.
-type storageInstanceInfo struct {
-	*runtime.InstanceInfo
-	ConnectedCount int                              `json:"connected_count"`           // Connected players not tracked by player session, as reported by GameLift or the deprecated player count.
-	PlayerSessions map[string]*storagePlayerSession `json:"player_sessions,omitempty"` // player session id -> seat
-	Seq            int64                            `json:"seq,omitempty"`             // Sequence number of the last applied update RPC, used to discard out of order updates.
-	LastSeen       int64                            `json:"last_seen,omitempty"`       // Unix time of the last heartbeat, only set if heartbeat tracking is enabled.
-}
-
-// touch records a heartbeat if heartbeat tracking is enabled. The last seen time is only refreshed once half of the
-// timeout has elapsed, so that heartbeats don't cause a write each time they're received.
-func (s *storageInstanceInfo) touch(now time.Time, heartbeatTimeout time.Duration) {
-	if heartbeatTimeout <= 0 {
-		return
-	}
-	if now.Unix()-s.LastSeen >= int64((heartbeatTimeout / 2).Seconds()) {
-		s.LastSeen = now.Unix()
-	}
-}
-
-// refreshPlayerCount releases the seats of player sessions that didn't connect in time, and recomputes the player count.
-func (s *storageInstanceInfo) refreshPlayerCount(now time.Time) {
-	for id, ps := range s.PlayerSessions {
-		if !ps.Connected && !now.Before(ps.Expiry) {
-			delete(s.PlayerSessions, id)
-		}
-	}
-	s.PlayerCount = s.ConnectedCount + len(s.PlayerSessions)
-}
-
-// reserve reserves a seat for each of the player sessions until expiry. Existing seats are kept.
-func (s *storageInstanceInfo) reserve(sessions []*runtime.SessionInfo, expiry time.Time) {
-	if s.PlayerSessions == nil {
-		s.PlayerSessions = make(map[string]*storagePlayerSession, len(sessions))
-	}
-	for _, session := range sessions {
-		if _, ok := s.PlayerSessions[session.SessionId]; ok {
-			continue
-		}
-		s.PlayerSessions[session.SessionId] = &storagePlayerSession{
-			UserId: session.UserId,
-			Expiry: expiry,
-		}
-	}
-}
-
-// setConnected replaces the player sessions connected to the game session, releasing the seats of the ones that
-// disconnected. If connected is nil, only the number of connected players is known and all the seats are released.
-func (s *storageInstanceInfo) setConnected(connected map[string]struct{}, playerCount int) {
-	if connected == nil {
-		s.PlayerSessions = nil
-		s.ConnectedCount = playerCount
-		return
-	}
-	for psid, ps := range s.PlayerSessions {
-		if _, ok := connected[psid]; !ok && ps.Connected {
-			// The player disconnected.
-			delete(s.PlayerSessions, psid)
-		}
-	}
-	if s.PlayerSessions == nil {
-		s.PlayerSessions = make(map[string]*storagePlayerSession, len(connected))
-	}
-	for psid := range connected {
-		if ps, ok := s.PlayerSessions[psid]; ok {
-			ps.Connected = true
-		} else {
-			// Player session created outside Nakama, or that connected after its seat was released.
-			s.PlayerSessions[psid] = &storagePlayerSession{Connected: true}
-		}
-	}
-	s.ConnectedCount = 0
-}
-
-var (
-	errGameSessionNotFound = errors.New("game session not found in storage")
-	// errNothingToWrite aborts a storage write retry when none of the entries changed.
-	errNothingToWrite = errors.New("nothing to write")
-)
-
-// writeStorageGameSessions atomically applies updateFn to the storage entries of the given game sessions, retrying on
-// concurrent writes. updateFn receives nil if a game session has no entry, and can return nil to leave it unchanged.
-// Entries whose value is unchanged aren't written. The resulting entries are returned in the order of ids.
-func (fm *GameLiftFleetManager) writeStorageGameSessions(ctx context.Context, ids []string, updateFn func(id string, current *storageInstanceInfo) (*storageInstanceInfo, error)) ([]*storageInstanceInfo, error) {
-	keys := make([]string, 0, len(ids))
-	reads := make([]*runtime.StorageRead, 0, len(ids))
+func (fm *GameLiftFleetManager) getDbGameSessions(ctx context.Context, ids []string) ([]*storageInstanceInfo, error) {
+	instances := make([]*storageInstanceInfo, 0, len(ids))
 	for _, id := range ids {
 		key, err := InstanceIdToStorageKey(id)
 		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, key)
-		reads = append(reads, &runtime.StorageRead{
+		objects, err := fm.nk.StorageRead(ctx, []*runtime.StorageRead{{
 			Collection: StorageGameLiftInstancesCollection(fm.namespace),
 			Key:        key,
+		}})
+		if err != nil {
+			return nil, err
+		}
+
+		if len(objects) == 0 {
+			return nil, nil
+		}
+
+		obj := objects[0]
+
+		var instance *storageInstanceInfo
+		if err = json.Unmarshal([]byte(obj.Value), &instance); err != nil {
+			return nil, err
+		}
+		instances = append(instances, instance)
+	}
+	return instances, nil
+}
+
+// storageInstanceInfo is the storage value of a game session. Its player count is the one last reported by the game
+// session through the update RPC, plus the players that joined since. Seats are reserved and enforced by GameLift.
+type storageInstanceInfo struct {
+	*runtime.InstanceInfo
+	LastSeen            int64            `json:"last_seen,omitempty"`             // Unix time of the last heartbeat, only set if heartbeat tracking is enabled.
+	Reservations        map[string]int64 `json:"reservations,omitempty"`          // A map of user IDs to expiry times of reserved seats.
+	ReportedPlayerCount *int             `json:"reported_player_count,omitempty"` // The player count last reported by the game session, excluding reservations.
+	ConnectedUserIds    []string         `json:"connected_user_ids,omitempty"`    // The connected users last reported by the game session, if it reports them.
+	Version             string           `json:"-"`
+}
+
+// newStorageInstanceInfo builds the storage value of a game session reported by GameLift, whose player count includes
+// all its reserved and active player sessions.
+func newStorageInstanceInfo(gs gltypes.GameSession) *storageInstanceInfo {
+	info := NewInstanceInfo(gs)
+	reported := info.PlayerCount
+	return &storageInstanceInfo{InstanceInfo: info, ReportedPlayerCount: &reported}
+}
+
+// stale reports whether the game session stopped sending heartbeats. Game sessions stored before heartbeat tracking
+// was enabled aren't stale until their next update.
+func (s *storageInstanceInfo) stale(now time.Time, heartbeatTimeout time.Duration) bool {
+	return heartbeatTimeout > 0 && s.LastSeen > 0 && s.LastSeen < now.Add(-heartbeatTimeout).Unix()
+}
+
+// update applies a change to the game session and recomputes its player count as the reported player count plus the
+// unexpired seat reservations. playerCount replaces the reported player count unless nil, reservations are the users
+// that just joined, and connections replace the reported connected users unless nil, releasing their reservations.
+func (s *storageInstanceInfo) update(now time.Time, playerCount *int, reservations, connections []string, metadata map[string]any) {
+	epoch := now.Unix()
+	if s.ReportedPlayerCount == nil {
+		// Entries stored before the reported player count was tracked separately.
+		reported := max(0, s.PlayerCount-len(s.Reservations))
+		s.ReportedPlayerCount = &reported
+	}
+	if playerCount != nil {
+		reported := *playerCount
+		s.ReportedPlayerCount = &reported
+	}
+	if connections != nil {
+		s.ConnectedUserIds = connections
+	}
+	if len(reservations) > 0 {
+		if s.Reservations == nil {
+			s.Reservations = make(map[string]int64)
+		}
+		for _, uid := range reservations {
+			s.Reservations[uid] = epoch + 60
+		}
+	}
+	maps.DeleteFunc(s.Reservations, func(uid string, expiry int64) bool {
+		return expiry <= epoch || slices.Contains(connections, uid)
+	})
+	s.PlayerCount = *s.ReportedPlayerCount + len(s.Reservations)
+	if metadata != nil {
+		if s.Metadata == nil {
+			s.Metadata = make(map[string]any)
+		}
+		for k, v := range metadata {
+			s.Metadata[k] = v
+		}
+	}
+}
+
+// heartbeat sets the last seen time if heartbeat tracking is enabled.
+func (s *storageInstanceInfo) heartbeat(now time.Time, heartbeatTimeout time.Duration) {
+	if heartbeatTimeout <= 0 {
+		return
+	}
+	s.LastSeen = now.Unix()
+}
+
+// updateStorageGameSessions stores new game sessions. The write is atomic and fails if any of them is already stored,
+// so that the state owned by Nakama (metadata, player count, reservations) is never overwritten by GameLift's.
+func (fm *GameLiftFleetManager) updateStorageGameSessions(ctx context.Context, instances []*storageInstanceInfo) error {
+	storageWrites := make([]*runtime.StorageWrite, 0, len(instances))
+	for _, i := range instances {
+		v, err := json.Marshal(i)
+		if err != nil {
+			return err
+		}
+
+		key, err := InstanceIdToStorageKey(i.Id)
+		if err != nil {
+			return err
+		}
+		storageWrites = append(storageWrites, &runtime.StorageWrite{
+			Collection: StorageGameLiftInstancesCollection(fm.namespace),
+			Key:        key,
+			Value:      string(v),
+			Version:    "*",
 		})
 	}
 
-	var written []*storageInstanceInfo
-	if _, err := fm.nk.StorageWriteRetry(ctx, reads, func(objects []*api.StorageObject) ([]*runtime.StorageWrite, error) {
-		objectsByKey := make(map[string]*api.StorageObject, len(objects))
-		for _, obj := range objects {
-			objectsByKey[obj.Key] = obj
-		}
-
-		now := time.Now()
-		written = make([]*storageInstanceInfo, 0, len(ids))
-		writes := make([]*runtime.StorageWrite, 0, len(ids))
-		for i, id := range ids {
-			var current *storageInstanceInfo
-			var original []byte
-			version := "*"
-			if obj, ok := objectsByKey[keys[i]]; ok {
-				if err := json.Unmarshal([]byte(obj.Value), &current); err != nil {
-					return nil, err
-				}
-				// The stored value can't be compared directly as the database may not preserve its formatting.
-				var err error
-				if original, err = json.Marshal(current); err != nil {
-					return nil, err
-				}
-				if current.ConnectedCount == 0 && current.PlayerSessions == nil {
-					// Entries written before seat reservations only have a player count. For any other entry
-					// this is a no-op, as the player count is 0 when there are no connected or reserved seats.
-					current.ConnectedCount = current.PlayerCount
-				}
-				version = obj.Version
-			}
-
-			next, err := updateFn(id, current)
-			if err != nil {
-				return nil, err
-			}
-			if next == nil {
-				continue
-			}
-			next.refreshPlayerCount(now)
-
-			v, err := json.Marshal(next)
-			if err != nil {
-				return nil, err
-			}
-			written = append(written, next)
-			if original != nil && bytes.Equal(v, original) {
-				continue
-			}
-			writes = append(writes, &runtime.StorageWrite{
-				Collection: StorageGameLiftInstancesCollection(fm.namespace),
-				Key:        keys[i],
-				Value:      string(v),
-				Version:    version,
-			})
-		}
-
-		if len(writes) == 0 {
-			return nil, errNothingToWrite
-		}
-		return writes, nil
-	}, storageWriteMaxRetries); err != nil && !errors.Is(err, errNothingToWrite) {
-		return nil, err
+	if _, err := fm.nk.StorageWrite(ctx, storageWrites); err != nil {
+		return err
 	}
 
-	return written, nil
-}
-
-// syncStorageGameSessions merges the game sessions state reported by GameLift into storage. New game sessions are
-// created with GameLift's player count, existing ones only have their status and connection info refreshed as Nakama
-// owns their player count and metadata.
-func (fm *GameLiftFleetManager) syncStorageGameSessions(ctx context.Context, instances []*runtime.InstanceInfo) ([]*runtime.InstanceInfo, error) {
-	ids := make([]string, 0, len(instances))
-	instancesById := make(map[string]*runtime.InstanceInfo, len(instances))
-	for _, i := range instances {
-		ids = append(ids, i.Id)
-		instancesById[i.Id] = i
-	}
-
-	written, err := fm.writeStorageGameSessions(ctx, ids, func(id string, current *storageInstanceInfo) (*storageInstanceInfo, error) {
-		instance := instancesById[id]
-		if current == nil {
-			created := &storageInstanceInfo{
-				InstanceInfo:   instance,
-				ConnectedCount: instance.PlayerCount,
-			}
-			// Give the game session a full heartbeat timeout to report in.
-			created.touch(time.Now(), fm.cfg.heartbeatTimeout)
-			return created, nil
-		}
-		current.Status = instance.Status
-		current.ConnectionInfo = instance.ConnectionInfo
-		return current, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	merged := make([]*runtime.InstanceInfo, 0, len(written))
-	for _, w := range written {
-		merged = append(merged, w.InstanceInfo)
-	}
-
-	return merged, nil
+	return nil
 }
 
 func (fm *GameLiftFleetManager) deleteStorageGameSessions(ctx context.Context, ids []string) error {
@@ -785,96 +716,143 @@ func (fm *GameLiftFleetManager) deleteStoragePlacements(ctx context.Context, pla
 
 func (fm *GameLiftFleetManager) Join(ctx context.Context, id string, userIds []string, metadata map[string]string) (joinInfo *runtime.JoinInfo, err error) {
 	if id == "" {
-		return nil, errors.New("expects id to be a valid GameSessionId")
+		return nil, runtime.NewError("expects id to be a valid GameSessionId", 3) // INVALID_ARGUMENT
 	}
 	if len(userIds) < 1 {
-		return nil, errors.New("expects userIds to have at least one valid user id")
+		return nil, runtime.NewError("expects userIds to have at least one valid user id", 3) // INVALID_ARGUMENT
 	}
 
-	sessionInfo := make([]*runtime.SessionInfo, 0, len(userIds))
-	joinedPlayerCount := 0
-	if len(userIds) == 1 {
-		var playerData *string
-		if metadata != nil {
-			playerData = new(string)
-			*playerData = metadata[userIds[0]]
-		}
-		input := &gamelift.CreatePlayerSessionInput{
-			GameSessionId: aws.String(id),
-			PlayerId:      aws.String(userIds[0]),
-			PlayerData:    playerData,
-		}
-
-		cps, err := fm.glService.CreatePlayerSession(ctx, input)
-		if err != nil {
-			fm.nk.MetricsCounterAdd("gamelift_api_errors", map[string]string{"operation": "CreatePlayerSession"}, 1)
-			return nil, err
-		}
-
-		sessionInfo = append(sessionInfo, &runtime.SessionInfo{
-			UserId:    *cps.PlayerSession.PlayerId,
-			SessionId: *cps.PlayerSession.PlayerSessionId,
-		})
-		joinedPlayerCount = 1
-	} else {
-		input := &gamelift.CreatePlayerSessionsInput{
-			GameSessionId: aws.String(id),
-			PlayerIds:     userIds,
-			PlayerDataMap: metadata,
-		}
-
-		cpss, err := fm.glService.CreatePlayerSessions(ctx, input)
-		if err != nil {
-			fm.nk.MetricsCounterAdd("gamelift_api_errors", map[string]string{"operation": "CreatePlayerSessions"}, 1)
-			return nil, err
-		}
-		for _, s := range cpss.PlayerSessions {
-			sessionInfo = append(sessionInfo, &runtime.SessionInfo{
-				UserId:    *s.PlayerId,
-				SessionId: *s.PlayerSessionId,
-			})
-			joinedPlayerCount++
-		}
-	}
-
-	fm.nk.MetricsCounterAdd("gamelift_player_sessions_created", nil, int64(joinedPlayerCount))
-
-	reserveFn := func(_ string, current *storageInstanceInfo) (*storageInstanceInfo, error) {
-		if current == nil {
-			return nil, errGameSessionNotFound
-		}
-		current.reserve(sessionInfo, time.Now().Add(fm.cfg.reservationTimeout))
-		return current, nil
-	}
-
-	written, err := fm.writeStorageGameSessions(ctx, []string{id}, reserveFn)
-	if errors.Is(err, errGameSessionNotFound) {
-		// instance does not exist in db - should not happen but check with AWS regardless.
-		if _, err = fm.Get(ctx, id); err != nil {
-			return nil, err
-		}
-		written, err = fm.writeStorageGameSessions(ctx, []string{id}, reserveFn)
-	}
+	key, err := InstanceIdToStorageKey(id)
 	if err != nil {
-		return nil, err
+		return nil, runtime.NewError("expects id to be a valid GameSessionId", 3) // INVALID_ARGUMENT
+	}
+
+	// GameLift reserves a seat for each player session, and rejects them if the game session is full.
+	sessionInfo, err := fm.createPlayerSessions(ctx, id, userIds, metadata)
+	if err != nil {
+		var (
+			errFull      *gltypes.GameSessionFullException
+			errNotFound  *gltypes.NotFoundException
+			errInvalidIn *gltypes.InvalidRequestException
+		)
+		switch {
+		case errors.As(err, &errFull):
+			fm.logger.WithField("error", err.Error()).Warn("attempted to join a full game session")
+			return nil, runtime.NewError("game session is full", 8) // RESOURCE_EXHAUSTED
+		case errors.As(err, &errNotFound):
+			fm.logger.WithField("error", err.Error()).Warn("game session not found when attempting to join")
+			return nil, ErrGameSessionNotFound
+		case errors.As(err, &errInvalidIn):
+			fm.logger.WithField("error", err.Error()).Warn("invalid input when attempting to join game session")
+			return nil, ErrInvalidInput
+		default:
+			fm.logger.WithField("error", err.Error()).Warn("error when attempting to join game session")
+			return nil, ErrInternalError
+		}
+	}
+
+	if len(sessionInfo) < 1 {
+		return nil, ErrGameSessionNotFound
+	}
+
+	reads := []*runtime.StorageRead{{
+		Collection: StorageGameLiftInstancesCollection(fm.namespace),
+		Key:        key,
+	}}
+
+	uids := make([]string, 0, len(userIds))
+	for _, s := range sessionInfo {
+		uids = append(uids, s.UserId)
+	}
+
+	var current *storageInstanceInfo
+	if _, err = fm.nk.StorageWriteRetry(ctx, reads, func(objects []*api.StorageObject) ([]*runtime.StorageWrite, error) {
+		if len(objects) < 1 {
+			return nil, runtime.NewError(fmt.Sprintf("game session with id: %q not found", id), 5) // NOT_FOUND
+		}
+		obj := objects[0]
+
+		if err = json.Unmarshal([]byte(obj.Value), &current); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal game session with id: %s from storage: %s", id, err.Error())
+		}
+
+		if current.stale(time.Now(), fm.cfg.heartbeatTimeout) {
+			return nil, runtime.NewError(fmt.Sprintf("game session with id: %q stopped sending heartbeats", id), 9) // FAILED_PRECONDITION
+		}
+
+		current.update(time.Now(), nil, uids, nil, nil)
+
+		value, err := json.Marshal(current)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal game session: %s", err.Error())
+		}
+
+		return []*runtime.StorageWrite{{
+			Collection: StorageGameLiftInstancesCollection(fm.namespace),
+			Key:        key,
+			Value:      string(value),
+			Version:    obj.Version,
+		}}, nil
+
+	}, 5); err != nil {
+		var rtErr *runtime.Error
+		switch {
+		case errors.As(err, &rtErr):
+			// Not found or stale, reported to the caller as is.
+			return nil, rtErr
+		case errors.Is(err, runtime.ErrStorageWriteExhaustedRetries):
+			fm.logger.Error("failed to update instance info: storage retries exhausted")
+		default:
+			fm.logger.WithField("error", err.Error()).Error("failed to update instance info")
+		}
+		return nil, ErrInternalError
 	}
 
 	return &runtime.JoinInfo{
-		InstanceInfo: written[0].InstanceInfo,
+		InstanceInfo: current.InstanceInfo,
 		SessionInfo:  sessionInfo,
 	}, nil
 }
 
+// createPlayerSessions creates a GameLift player session for each of the users on the game session.
+func (fm *GameLiftFleetManager) createPlayerSessions(ctx context.Context, id string, userIds []string, metadata map[string]string) ([]*runtime.SessionInfo, error) {
+	sessionInfo := make([]*runtime.SessionInfo, 0, len(userIds))
+	input := &gamelift.CreatePlayerSessionsInput{
+		GameSessionId: aws.String(id),
+		PlayerIds:     userIds,
+		PlayerDataMap: metadata,
+	}
+
+	cpss, err := fm.glService.CreatePlayerSessions(ctx, input)
+	if err != nil {
+		fm.nk.MetricsCounterAdd("gamelift_api_errors", map[string]string{"operation": "CreatePlayerSessions"}, 1)
+		return nil, err
+	}
+	for _, s := range cpss.PlayerSessions {
+		sessionInfo = append(sessionInfo, &runtime.SessionInfo{
+			UserId:    *s.PlayerId,
+			SessionId: *s.PlayerSessionId,
+		})
+	}
+
+	fm.nk.MetricsCounterAdd("gamelift_player_sessions_created", nil, int64(len(sessionInfo)))
+
+	return sessionInfo, nil
+}
+
 var (
-	ErrInvalidInput  = runtime.NewError("input is invalid", 3)       // INVALID_ARGUMENT
-	ErrInternalError = runtime.NewError("internal server error", 13) // INTERNAL
+	ErrInvalidInput        = runtime.NewError("input is invalid", 3)       // INVALID_ARGUMENT
+	ErrInternalError       = runtime.NewError("internal server error", 13) // INTERNAL
+	ErrGameSessionNotFound = runtime.NewError("game session not found", 5) // NOT_FOUND
+
+	// errNothingToWrite aborts a storage write retry when the entry is unchanged.
+	errNothingToWrite = errors.New("nothing to write")
 )
 
 type UpdateInstanceInfoRequest struct {
 	Id               string         `json:"id"`
-	Seq              int64          `json:"seq"`                // Optional increasing sequence number, the connected players of out of order updates are discarded.
-	PlayerSessionIds []string       `json:"player_session_ids"` // Player sessions currently connected to the game session.
-	PlayerCount      int            `json:"player_count"`       // Deprecated: only used if player_session_ids is not set.
+	ConnectedUserIds []string       `json:"connected_user_ids"` // Users currently connected to the game session. Left unchanged if not set.
+	PlayerCount      *int           `json:"player_count"`       // Deprecated: only used if connected_user_ids is not set.
 	Metadata         map[string]any `json:"metadata"`
 }
 
@@ -882,19 +860,48 @@ func (fm *GameLiftFleetManager) UpdateInstanceInfo(ctx context.Context, logger r
 	var req *UpdateInstanceInfoRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		logger.WithField("error", err.Error()).Error("failed to unmarshal updateInstanceInfo request")
-		return "", ErrInternalError
+		return "", ErrInvalidInput
 	}
 
 	if req.Id == "" {
 		return "", ErrInvalidInput
 	}
 
-	if err := fm.update(ctx, req.Id, req.Seq, req.PlayerSessionIds, req.PlayerCount, req.Metadata); err != nil {
-		logger.WithField("error", err.Error()).Error("failed to update instance info")
-		if errors.Is(err, ErrInvalidInput) {
-			return "", ErrInvalidInput
+	playerCount := req.PlayerCount
+	var connected []string
+	if req.ConnectedUserIds != nil {
+		connected = make([]string, 0, len(req.ConnectedUserIds))
+		for _, uid := range req.ConnectedUserIds {
+			if uid != "" && !slices.Contains(connected, uid) {
+				connected = append(connected, uid)
+			}
 		}
-		return "", ErrInternalError
+		playerCount = new(int)
+		*playerCount = len(connected)
+	}
+
+	if _, err := InstanceIdToStorageKey(req.Id); err != nil {
+		return "", ErrInvalidInput
+	}
+
+	// Updates are fire and forget: only invalid requests are reported to the game session, other failures are logged
+	// as the next update or heartbeat supersedes this one.
+	logger = logger.WithField("instance_id", req.Id)
+
+	// Ensure the game session is stored, as the update may arrive before the placement fulfilled event.
+	current, err := fm.get(ctx, req.Id)
+	if err != nil {
+		logger.WithField("error", err.Error()).Warn("failed to get instance info")
+		return "", nil
+	}
+	if current == nil {
+		logger.Warn("failed to update instance info: game session not active")
+		return "", nil
+	}
+
+	if err := fm.update(ctx, req.Id, playerCount, connected, req.Metadata, true); err != nil {
+		logger.WithField("error", err.Error()).Warn("failed to update instance info")
+		return "", nil
 	}
 
 	return "", nil
@@ -908,7 +915,7 @@ func (fm *GameLiftFleetManager) DeleteInstanceInfo(ctx context.Context, logger r
 	var req *DeleteInstanceInfoRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		logger.WithField("error", err.Error()).Error("failed to unmarshal deleteInstanceInfo request")
-		return "", ErrInternalError
+		return "", ErrInvalidInput
 	}
 
 	if len(req.Id) < 1 {
@@ -925,77 +932,72 @@ func (fm *GameLiftFleetManager) DeleteInstanceInfo(ctx context.Context, logger r
 	return "", nil
 }
 
-// Update sets the number of players connected to a game session. As the connected player sessions aren't known, any
-// seat reservations are dropped. Game sessions should invoke the update RPC with the connected player session ids
-// instead.
-func (fm *GameLiftFleetManager) Update(ctx context.Context, id string, playerCount int, metadata map[string]any) error {
-	return fm.update(ctx, id, 0, nil, playerCount, metadata)
+// Update only updates the metadata of the game session, as its player count is reported by the game session.
+func (fm *GameLiftFleetManager) Update(ctx context.Context, id string, _ int, metadata map[string]any) error {
+	return fm.update(ctx, id, nil, nil, metadata, false)
 }
 
-// update sets the player sessions connected to a game session, or only their count if playerSessionIds is nil, and
-// its metadata. The metadata is only stored in Nakama, which owns it, and isn't propagated to GameLift. If seq is set,
-// the connected players are only applied if seq is greater than the last applied one, as each update replaces them.
-// Metadata is always applied, as updates only include the keys that changed. Every update counts as a heartbeat.
-func (fm *GameLiftFleetManager) update(ctx context.Context, id string, seq int64, playerSessionIds []string, playerCount int, metadata map[string]any) error {
-	if m := metadata[GamePropertiesKey]; m != nil {
-		mmap, ok := m.(map[string]any)
-		if !ok {
-			return fmt.Errorf("%w: 'GameProperties' value must be map[string]string", ErrInvalidInput)
-		}
-		for k, v := range mmap {
-			if _, ok := v.(string); !ok {
-				return fmt.Errorf("%w: 'GameProperties' value for key %q must be a string", ErrInvalidInput, k)
-			}
-		}
-	}
-
-	var connected map[string]struct{}
-	if playerSessionIds != nil {
-		connected = make(map[string]struct{}, len(playerSessionIds))
-		for _, psid := range playerSessionIds {
-			if psid != "" {
-				connected[psid] = struct{}{}
-			}
-		}
-	}
-
-	updateFn := func(_ string, current *storageInstanceInfo) (*storageInstanceInfo, error) {
-		if current == nil {
-			return nil, errGameSessionNotFound
-		}
-		current.touch(time.Now(), fm.cfg.heartbeatTimeout)
-		// Out of order or duplicate updates report outdated connected players.
-		if seq == 0 || seq > current.Seq {
-			current.setConnected(connected, playerCount)
-			current.Seq = max(current.Seq, seq)
-		}
-		if current.Metadata == nil {
-			current.Metadata = make(map[string]any)
-		}
-		for _, k := range []string{GameSessionDataKey, GamePropertiesKey, GameSessionNameKey} {
-			if m := metadata[k]; m != nil {
-				current.Metadata[k] = m
-			}
-		}
-		return current, nil
-	}
-
-	written, err := fm.writeStorageGameSessions(ctx, []string{id}, updateFn)
-	if errors.Is(err, errGameSessionNotFound) {
-		// instance info was not found in the db, fetch it from AWS before applying the update.
-		if _, err = fm.Get(ctx, id); err != nil {
-			return err
-		}
-		written, err = fm.writeStorageGameSessions(ctx, []string{id}, updateFn)
-	}
+// update sets the player count of a game session, unless playerCount is nil, and its metadata. The seat reservations
+// of the connected users are released, as they're counted in playerCount. The metadata is only stored in Nakama,
+// which owns it, and isn't propagated to GameLift. Only updates from the game session itself count as a heartbeat.
+func (fm *GameLiftFleetManager) update(ctx context.Context, id string, playerCount *int, connected []string, metadata map[string]any, heartbeat bool) error {
+	key, err := InstanceIdToStorageKey(id)
 	if err != nil {
-		return fmt.Errorf("failed to update db instance info: %s", err.Error())
+		return err
 	}
 
-	if newInfo, err := json.Marshal(written[0]); err == nil {
-		fm.logger.WithField("update_instance_info", string(newInfo)).Debug("received update from headless instance")
-	} else {
-		fm.logger.WithField("err", err.Error()).Debug("failed to marshal db info")
+	reads := []*runtime.StorageRead{{
+		Collection: StorageGameLiftInstancesCollection(fm.namespace),
+		Key:        key,
+	}}
+
+	if _, err = fm.nk.StorageWriteRetry(ctx, reads, func(objects []*api.StorageObject) ([]*runtime.StorageWrite, error) {
+		if len(objects) == 0 {
+			return nil, ErrGameSessionNotFound
+		}
+		obj := objects[0]
+
+		var current *storageInstanceInfo
+		if err := json.Unmarshal([]byte(obj.Value), &current); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal game session with id: %s from storage: %s", id, err.Error())
+		}
+		// The stored value is re-marshalled rather than compared as is, as storage may not preserve its formatting.
+		original, err := json.Marshal(current)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal game session: %s", err.Error())
+		}
+
+		now := time.Now()
+		current.update(now, playerCount, nil, connected, metadata)
+		if heartbeat {
+			current.heartbeat(now, fm.cfg.heartbeatTimeout)
+		}
+
+		value, err := json.Marshal(current)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal game session: %s", err.Error())
+		}
+		if bytes.Equal(value, original) {
+			return nil, errNothingToWrite
+		}
+
+		return []*runtime.StorageWrite{{
+			Collection: StorageGameLiftInstancesCollection(fm.namespace),
+			Key:        key,
+			Value:      string(value),
+			Version:    obj.Version,
+		}}, nil
+	}, 5); err != nil {
+		if errors.Is(err, errNothingToWrite) {
+			return nil
+		}
+		if errors.Is(err, ErrGameSessionNotFound) {
+			return ErrGameSessionNotFound
+		}
+		if errors.Is(err, runtime.ErrStorageWriteExhaustedRetries) {
+			return errors.New("storage retries exhausted")
+		}
+		return err
 	}
 
 	return nil
@@ -1007,432 +1009,4 @@ func (fm *GameLiftFleetManager) Delete(ctx context.Context, id string) error {
 	}
 
 	return nil
-}
-
-const (
-	GameLiftEventIdPlacementFulfilled = "PlacementFulfilled"
-	GameLiftEventIdPlacementCancelled = "PlacementCancelled"
-	GameLiftEventIdPlacementTimedOut  = "PlacementTimedOut"
-	GameLiftEventIdPlacementFailed    = "PlacementFailed"
-)
-
-type SqsMessage struct {
-	Type             string    `json:"Type"`
-	MessageId        string    `json:"MessageId"`
-	TopicArn         string    `json:"TopicArn"`
-	Message          string    `json:"Message"`
-	Timestamp        time.Time `json:"Timestamp"`
-	SignatureVersion string    `json:"SignatureVersion"`
-	Signature        string    `json:"Signature"`
-	SigningCertURL   string    `json:"SigningCertURL"`
-	UnsubscribeURL   string    `json:"UnsubscribeURL"`
-}
-
-type SqsMessagePlacementEventBody struct {
-	Version    string    `json:"version"`
-	Id         string    `json:"id"`
-	DetailType string    `json:"detail-type"`
-	Source     string    `json:"source"`
-	Account    string    `json:"account"`
-	Time       time.Time `json:"time"`
-	Region     string    `json:"region"`
-	Resources  []string  `json:"resources"`
-	Detail     struct {
-		Type                 string    `json:"type"`
-		PlacementId          string    `json:"placementId"`
-		Port                 string    `json:"port"`
-		GameSessionArn       string    `json:"gameSessionArn"`
-		IpAddress            string    `json:"ipAddress"`
-		DnsName              string    `json:"dnsName"`
-		StartTime            time.Time `json:"startTime"`
-		EndTime              time.Time `json:"endTime"`
-		GameSessionRegion    string    `json:"gameSessionRegion"`
-		PlacedPlayerSessions []struct {
-			PlayerId        string `json:"playerId"`
-			PlayerSessionId string `json:"playerSessionId"`
-		} `json:"placedPlayerSessions"`
-	} `json:"detail"`
-}
-
-func (fm *GameLiftFleetManager) processSqsPlacementEvents() {
-	receiveMessageInput := &sqs.ReceiveMessageInput{
-		QueueUrl:            aws.String(fm.cfg.aws.PlacementEventsSqsUrl),
-		MaxNumberOfMessages: int32(fm.cfg.sqsMessageBatchSize),
-		VisibilityTimeout:   int32(fm.cfg.sqsVisibilityTimeout.Seconds()),
-		WaitTimeSeconds:     int32(fm.cfg.sqsWaitTime.Seconds()),
-	}
-
-	ctx := fm.ctx
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			message, err := fm.sqsService.ReceiveMessage(ctx, receiveMessageInput)
-			if err != nil {
-				if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "context canceled") {
-					return
-				}
-
-				fm.nk.MetricsCounterAdd("gamelift_sqs_errors", map[string]string{"stage": "receive"}, 1)
-				fm.logger.WithField("error", err.Error()).Error("failed to fetch aws sqs messages from queue.")
-				continue
-			}
-
-			if len(message.Messages) == 0 {
-				continue
-			}
-
-			processed := make([]bool, len(message.Messages))
-			wg := sync.WaitGroup{}
-			t := time.Now()
-			for i, m := range message.Messages {
-				wg.Go(func() {
-					processed[i] = fm.processSqsPlacementEvent(ctx, m)
-				})
-			}
-			wg.Wait()
-			fm.logger.WithField("processed", processed).WithField("total", len(message.Messages)).WithField("duration_ms", time.Since(t).Milliseconds()).Info("sqs placement events processed")
-
-			ackEntries := make([]sqstypes.DeleteMessageBatchRequestEntry, 0, len(message.Messages))
-			for i, m := range message.Messages {
-				if !processed[i] {
-					fm.nk.MetricsCounterAdd("gamelift_sqs_messages_processed", map[string]string{"result": "failure"}, 1)
-					continue
-				}
-				fm.nk.MetricsCounterAdd("gamelift_sqs_messages_processed", map[string]string{"result": "success"}, 1)
-				ackEntries = append(ackEntries, sqstypes.DeleteMessageBatchRequestEntry{
-					Id:            m.MessageId,
-					ReceiptHandle: m.ReceiptHandle,
-				})
-			}
-
-			if len(ackEntries) > 0 {
-				res, err := fm.sqsService.DeleteMessageBatch(ctx, &sqs.DeleteMessageBatchInput{
-					QueueUrl: aws.String(fm.cfg.aws.PlacementEventsSqsUrl),
-					Entries:  ackEntries,
-				})
-				if err != nil {
-					fm.nk.MetricsCounterAdd("gamelift_sqs_errors", map[string]string{"stage": "delete"}, int64(len(ackEntries)))
-					fm.logger.WithField("error", err.Error()).WithField("entries", len(ackEntries)).Error("failed to delete sqs message batch")
-				} else if len(res.Failed) > 0 {
-					fm.nk.MetricsCounterAdd("gamelift_sqs_errors", map[string]string{"stage": "delete"}, int64(len(res.Failed)))
-					fm.logger.WithField("failed", res.Failed).WithField("entries", len(ackEntries)).Error("failed to delete some sqs messages")
-				}
-			}
-		}
-	}
-}
-
-// processSqsPlacementEvent handles a single placement event message and reports whether it was
-// successfully processed and can be acked. Messages that fail are left on the queue to be redelivered.
-// Malformed messages are acked, as redelivering them would never succeed.
-func (fm *GameLiftFleetManager) processSqsPlacementEvent(ctx context.Context, m sqstypes.Message) bool {
-	logger := fm.logger.WithField("message_id", *m.MessageId)
-	logger.WithField("message_body", *m.Body).Debug("Sqs placement notification received.")
-
-	var queueMsg SqsMessage
-	if err := json.Unmarshal([]byte(*m.Body), &queueMsg); err != nil {
-		fm.nk.MetricsCounterAdd("gamelift_sqs_errors", map[string]string{"stage": "unmarshal_queue"}, 1)
-		logger.WithField("error", err.Error()).WithField("message_body", *m.Body).Error("failed to unmarshal sqs queue message body, discarding message.")
-		return true
-	}
-
-	var placementEventMsg *SqsMessagePlacementEventBody
-	if err := json.Unmarshal([]byte(queueMsg.Message), &placementEventMsg); err != nil || placementEventMsg == nil {
-		errMsg := "empty event body"
-		if err != nil {
-			errMsg = err.Error()
-		}
-		fm.nk.MetricsCounterAdd("gamelift_sqs_errors", map[string]string{"stage": "unmarshal_event"}, 1)
-		logger.WithField("error", errMsg).WithField("message_body", *m.Body).Error("failed to unmarshal sqs event body, discarding message.")
-		return true
-	}
-
-	placementId := placementEventMsg.Detail.PlacementId
-	eventMetadata := map[string]any{"event": *m.Body}
-
-	switch placementEventMsg.Detail.Type {
-	case GameLiftEventIdPlacementFulfilled:
-		var sessions []*runtime.SessionInfo
-		if len(placementEventMsg.Detail.PlacedPlayerSessions) > 0 {
-			sessions = make([]*runtime.SessionInfo, len(placementEventMsg.Detail.PlacedPlayerSessions))
-			for i, s := range placementEventMsg.Detail.PlacedPlayerSessions {
-				sessions[i] = &runtime.SessionInfo{
-					UserId:    s.PlayerId,
-					SessionId: s.PlayerSessionId,
-				}
-			}
-		}
-
-		instanceInfo, err := fm.resolvePlacementFulfilled(ctx, placementEventMsg, sessions)
-		if err != nil {
-			logger.WithField("error", err.Error()).Error("failed to resolve fulfilled placement instance info")
-			return false
-		}
-
-		fm.nk.MetricsCounterAdd("gamelift_placement_requests", map[string]string{"status": "fulfilled"}, 1)
-		fm.nk.MetricsCounterAdd("gamelift_player_sessions_created", nil, int64(len(sessions)))
-		fm.nk.MetricsCounterAdd("gamelift_placement_events", map[string]string{"event": GameLiftEventIdPlacementFulfilled}, 1)
-		fm.nk.MetricsTimerRecord("gamelift_placement_fulfillment_duration", nil, placementEventMsg.Detail.EndTime.Sub(placementEventMsg.Detail.StartTime))
-		// Spin callback in separate goroutine to not delay the batch ack.
-		go fm.callbackHandler.InvokeCallback(placementId, runtime.CreateSuccess, instanceInfo, sessions, eventMetadata, nil)
-	case GameLiftEventIdPlacementTimedOut, GameLiftEventIdPlacementCancelled, GameLiftEventIdPlacementFailed:
-		// A failed delete doesn't block the ack, the sync worker eventually removes stale placement entries.
-		if err := fm.deleteStoragePlacements(ctx, []string{placementId}); err != nil {
-			logger.WithField("error", err.Error()).WithField("placement_id", placementId).Warn("failed to delete placement storage entry")
-		}
-
-		status := runtime.CreateError
-		if placementEventMsg.Detail.Type == GameLiftEventIdPlacementTimedOut {
-			status = runtime.CreateTimeout
-		}
-
-		fm.nk.MetricsCounterAdd("gamelift_placement_events", map[string]string{"event": placementEventMsg.Detail.Type}, 1)
-		go fm.callbackHandler.InvokeCallback(placementId, status, nil, nil, eventMetadata, errors.New(placementEventMsg.Detail.Type))
-	default:
-		// Nothing to do for unknown event types; ack them so they aren't redelivered forever.
-		logger.WithField("type", placementEventMsg.Detail.Type).Warn("unhandled game session placement state")
-	}
-
-	return true
-}
-
-// resolvePlacementFulfilled builds the instance info of a fulfilled placement and stores it under the game session id.
-func (fm *GameLiftFleetManager) resolvePlacementFulfilled(ctx context.Context, event *SqsMessagePlacementEventBody, sessions []*runtime.SessionInfo) (*runtime.InstanceInfo, error) {
-	placementId := event.Detail.PlacementId
-	gameSessionId := event.Detail.GameSessionArn
-	// Derived from the event only, so redeliveries reserve the same seats.
-	expiry := event.Detail.EndTime.Add(fm.cfg.reservationTimeout)
-
-	placement, err := fm.getStoragePlacement(ctx, placementId)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read placement from db: %s", err.Error())
-	}
-
-	var created *storageInstanceInfo
-	if placement != nil {
-		port, err := strconv.Atoi(event.Detail.Port)
-		if err != nil {
-			return nil, fmt.Errorf("invalid placement event port %q: %s", event.Detail.Port, err.Error())
-		}
-
-		created = &storageInstanceInfo{InstanceInfo: &runtime.InstanceInfo{
-			Id: gameSessionId,
-			ConnectionInfo: &runtime.ConnectionInfo{
-				IpAddress: event.Detail.IpAddress,
-				DnsName:   event.Detail.DnsName,
-				Port:      port,
-			},
-			CreateTime: event.Detail.EndTime,
-			Status:     string(gltypes.GameSessionStatusActive),
-			Metadata:   placement.Metadata,
-		}}
-		// Give the game session a full heartbeat timeout to report in.
-		created.touch(time.Now(), fm.cfg.heartbeatTimeout)
-	}
-
-	// The entry may already exist if the update RPC ran first or the event is redelivered. Its state is newer, so the
-	// placed player sessions are only merged into it.
-	var source string
-	written, err := fm.writeStorageGameSessions(ctx, []string{gameSessionId}, func(_ string, current *storageInstanceInfo) (*storageInstanceInfo, error) {
-		source = "db"
-		if current == nil {
-			if created == nil {
-				return nil, errGameSessionNotFound
-			}
-			current, source = created, "placement"
-		}
-		current.reserve(sessions, expiry)
-		return current, nil
-	})
-	switch {
-	case errors.Is(err, errGameSessionNotFound):
-		// GameLift's player count already includes the placed player sessions.
-		fm.nk.MetricsCounterAdd("gamelift_placement_fulfilled_source", map[string]string{"source": "gamelift"}, 1)
-		return fm.Get(ctx, gameSessionId)
-	case err != nil:
-		return nil, fmt.Errorf("failed to store instance info: %s", err.Error())
-	}
-
-	if placement != nil {
-		// A failed delete doesn't block the ack, the sync worker eventually removes it.
-		if err := fm.deleteStoragePlacements(ctx, []string{placementId}); err != nil {
-			fm.logger.WithField("error", err.Error()).WithField("placement_id", placementId).Warn("failed to delete placement storage entry")
-		}
-	}
-
-	fm.nk.MetricsCounterAdd("gamelift_placement_fulfilled_source", map[string]string{"source": source}, 1)
-
-	return written[0].InstanceInfo, nil
-}
-
-func (fm *GameLiftFleetManager) syncInstancesWorker() {
-	deleteTerminatedInstancesFn := func() {
-		// Collect every page before diffing, otherwise entries belonging to later pages would be removed.
-		activeInstances := make([]*runtime.InstanceInfo, 0)
-		cursor := ""
-		for {
-			instances, nextCursor, err := fm.listGameliftActiveInstances(fm.ctx, cursor)
-			if err != nil {
-				fm.logger.WithField("error", err.Error()).Error("failed to list gamelift terminated instances")
-				return
-			}
-			activeInstances = append(activeInstances, instances...)
-			if nextCursor == "" {
-				break
-			}
-			cursor = nextCursor
-		}
-		fm.logger.WithField("active_instances", len(activeInstances)).Debug("fetched active game instances list")
-
-		dbInstances, err := fm.listDbGameSessions(fm.ctx)
-		if err != nil {
-			fm.logger.WithField("error", err.Error()).Error("failed to read instances from db")
-			return
-		}
-
-		activeInstancesMap := make(map[string]struct{}, len(activeInstances))
-		for _, i := range activeInstances {
-			activeInstancesMap[i.Id] = struct{}{}
-		}
-
-		instancesToRemove := make([]string, 0)
-		placementsToRemove := make([]string, 0)
-		for _, dbInfo := range dbInstances {
-			if dbInfo.Status == GameSessionStatusPlaced {
-				// Placements still in flight are kept, stale ones never got (or lost) their placement event.
-				if time.Since(dbInfo.CreateTime) > fm.cfg.placementTimeout {
-					placementsToRemove = append(placementsToRemove, dbInfo.Id)
-				}
-				continue
-			}
-			if _, ok := activeInstancesMap[dbInfo.Id]; !ok {
-				instancesToRemove = append(instancesToRemove, dbInfo.Id)
-			}
-		}
-
-		// Merging the GameLift state also drops expired seat reservations.
-		for batch := range slices.Chunk(activeInstances, syncWriteBatchSize) {
-			if _, err = fm.syncStorageGameSessions(fm.ctx, batch); err != nil {
-				fm.logger.WithField("error", err.Error()).Error("failed to update db instances")
-				return
-			}
-		}
-
-		if len(instancesToRemove) > 0 {
-			if err = fm.deleteStorageGameSessions(fm.ctx, instancesToRemove); err != nil {
-				fm.logger.WithField("error", err.Error()).Error("failed to delete a game instances")
-				return
-			}
-		}
-
-		if len(placementsToRemove) > 0 {
-			fm.logger.WithField("placement_ids", placementsToRemove).Info("removing stale placement entries")
-			if err = fm.deleteStoragePlacements(fm.ctx, placementsToRemove); err != nil {
-				fm.logger.WithField("error", err.Error()).Error("failed to delete stale placements")
-				return
-			}
-		}
-	}
-
-	deleteTerminatedInstancesFn()
-
-	t := time.NewTicker(fm.cfg.gameLiftPollingPeriod)
-	for {
-		select {
-		case <-fm.ctx.Done():
-			return
-		case <-t.C:
-			deleteTerminatedInstancesFn()
-		}
-	}
-}
-
-func (fm *GameLiftFleetManager) listGameliftActiveInstances(ctx context.Context, cursor string) ([]*runtime.InstanceInfo, string, error) {
-	params := &gamelift.DescribeGameSessionsInput{
-		AliasId:      aws.String(fm.cfg.aws.FleetAlias),
-		Limit:        aws.Int32(100), // Max AWS API limit is 100
-		StatusFilter: aws.String(string(gltypes.GameSessionStatusActive)),
-	}
-	if cursor != "" {
-		params.NextToken = aws.String(cursor)
-	}
-
-	out, err := fm.glService.DescribeGameSessions(ctx, params)
-	if err != nil {
-		fm.nk.MetricsCounterAdd("gamelift_api_errors", map[string]string{"operation": "DescribeGameSessions"}, 1)
-		return nil, "", err
-	}
-
-	if len(out.GameSessions) == 0 {
-		return nil, "", nil
-	}
-
-	activeSessions := make([]*runtime.InstanceInfo, 0, len(out.GameSessions))
-	for _, s := range out.GameSessions {
-		activeSessions = append(activeSessions, NewInstanceInfo(s))
-	}
-
-	var nextCursor string
-	if out.NextToken != nil {
-		nextCursor = *out.NextToken
-	}
-
-	return activeSessions, nextCursor, nil
-}
-
-func NewInstanceInfo(gs gltypes.GameSession) *runtime.InstanceInfo {
-	metadata := make(map[string]any)
-	if gs.GameSessionData != nil {
-		metadata[GameSessionDataKey] = *gs.GameSessionData
-	}
-	if len(gs.GameProperties) > 0 {
-		props := make(map[string]string, len(gs.GameProperties))
-		for _, p := range gs.GameProperties {
-			props[*p.Key] = *p.Value
-		}
-		metadata[GamePropertiesKey] = props
-	}
-	if gs.Name != nil {
-		metadata[GameSessionNameKey] = *gs.Name
-	}
-
-	dns := ""
-	if gs.DnsName != nil {
-		dns = *gs.DnsName
-	}
-
-	return &runtime.InstanceInfo{
-		Id: *gs.GameSessionId,
-		ConnectionInfo: &runtime.ConnectionInfo{
-			IpAddress: *gs.IpAddress,
-			DnsName:   dns,
-			Port:      int(*gs.Port),
-		},
-		CreateTime:  *gs.CreationTime,
-		PlayerCount: int(*gs.CurrentPlayerSessionCount),
-		Status:      string(gs.Status),
-		Metadata:    metadata,
-	}
-}
-
-// PlacementIdToStorageKey returns the storage key of a PLACED entry. The prefix keeps it from ever colliding with a
-// game session key.
-func PlacementIdToStorageKey(placementId string) string {
-	return "placement_" + placementId
-}
-
-func InstanceIdToStorageKey(id string) (string, error) {
-	tokens := strings.Split(id, "/")
-	if len(tokens) < 2 {
-		return "", errors.New("failed to convert instance id: %s to storage key")
-	}
-
-	return tokens[len(tokens)-1], nil
-}
-
-func (fm *GameLiftFleetManager) GeneratePlacementId() string {
-	return fm.callbackHandler.GenerateCallbackId()
 }
