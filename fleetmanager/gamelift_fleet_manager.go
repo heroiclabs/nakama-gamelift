@@ -598,17 +598,18 @@ func (s *storageInstanceInfo) update(now time.Time, playerCount *int, reservatio
 		}
 	}
 	maps.DeleteFunc(s.Reservations, func(uid string, expiry int64) bool {
-		return expiry <= epoch || slices.Contains(connections, uid)
+		return expiry <= epoch || slices.Contains(s.ConnectedUserIds, uid)
 	})
-	if len(connections) > 0 {
-		// Favor the reported connected users ofer the player count.
-		s.PlayerCount = *s.ReportedPlayerCount + len(s.Reservations)
-	} else if playerCount != nil {
+	if playerCount != nil && connections == nil {
 		// This ignores reservations because the game session is reporting its player count.
 		// We may have situations where reservations for players that have not yet connected are ignored towards the
 		// total count, but this is a tradeoff from sending heartbeats (which enables more accurate counts between
 		// Nakama and GameSession).
 		s.PlayerCount = *s.ReportedPlayerCount
+	} else {
+		// Favor the reported connected users over the player count. This also covers empty connection lists and
+		// updates that only change reservations or metadata.
+		s.PlayerCount = *s.ReportedPlayerCount + len(s.Reservations)
 	}
 
 	if metadata != nil {
