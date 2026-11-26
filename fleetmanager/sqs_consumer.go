@@ -244,7 +244,6 @@ func (fm *GameLiftFleetManager) resolvePlacementFulfilled(ctx context.Context, e
 	}}
 
 	var current *storageInstanceInfo
-	var source string
 	if _, err = fm.nk.StorageWriteRetry(ctx, reads, func(objects []*api.StorageObject) ([]*runtime.StorageWrite, error) {
 		version := "*"
 		current = nil
@@ -254,7 +253,6 @@ func (fm *GameLiftFleetManager) resolvePlacementFulfilled(ctx context.Context, e
 		case len(objects) > 0:
 			// The update RPC ran first or the event was redelivered. Its reported state is newer, so it's kept and only
 			// the placed players that it doesn't report as connected get a reservation.
-			source = "db"
 			version = objects[0].Version
 			if err := json.Unmarshal([]byte(objects[0].Value), &current); err != nil {
 				return nil, fmt.Errorf("failed to unmarshal game session with id: %s from storage: %s", gameSessionId, err.Error())
@@ -263,7 +261,6 @@ func (fm *GameLiftFleetManager) resolvePlacementFulfilled(ctx context.Context, e
 				return slices.Contains(current.ConnectedUserIds, uid)
 			})
 		case placement != nil:
-			source = "placement"
 			current = &storageInstanceInfo{
 				InstanceInfo: &runtime.InstanceInfo{
 					Id: gameSessionId,
@@ -282,7 +279,6 @@ func (fm *GameLiftFleetManager) resolvePlacementFulfilled(ctx context.Context, e
 			// The placement inputs are gone, fetch the game session from GameLift. Its player count already includes
 			// the placed player sessions, so they don't get a reservation. If the game session is stored concurrently,
 			// this write conflicts and is retried against that entry.
-			source = "gamelift"
 			gs, err := fm.describeGameSession(ctx, gameSessionId)
 			if err != nil {
 				return nil, err
@@ -325,8 +321,6 @@ func (fm *GameLiftFleetManager) resolvePlacementFulfilled(ctx context.Context, e
 			fm.logger.WithField("error", err.Error()).WithField("placement_id", placementId).Warn("failed to delete placement storage entry")
 		}
 	}
-
-	fm.nk.MetricsCounterAdd("gamelift_placement_fulfilled_source", map[string]string{"source": source}, 1)
 
 	return current.InstanceInfo, nil
 }

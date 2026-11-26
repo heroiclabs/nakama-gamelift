@@ -407,6 +407,10 @@ func (fm *GameLiftFleetManager) get(ctx context.Context, id string) (*storageIns
 		switch gs.Status {
 		case gltypes.GameSessionStatusActive:
 			if err = fm.updateStorageGameSessions(ctx, []*storageInstanceInfo{info}); err != nil {
+				if errors.Is(err, runtime.ErrStorageRejectedVersion) {
+					// Concurrent insertion occurred. Return the existing instance info from storage instead of failing the request.
+					return info, nil
+				}
 				return nil, fmt.Errorf("failed to update gamelift game session instance info to storage: %s", err.Error())
 			}
 			return info, nil
@@ -596,7 +600,17 @@ func (s *storageInstanceInfo) update(now time.Time, playerCount *int, reservatio
 	maps.DeleteFunc(s.Reservations, func(uid string, expiry int64) bool {
 		return expiry <= epoch || slices.Contains(connections, uid)
 	})
-	s.PlayerCount = *s.ReportedPlayerCount + len(s.Reservations)
+	if len(connections) > 0 {
+		// Favor the reported connected users ofer the player count.
+		s.PlayerCount = *s.ReportedPlayerCount + len(s.Reservations)
+	} else if playerCount != nil {
+		// This ignores reservations because the game session is reporting its player count.
+		// We may have situations where reservations for players that have not yet connected are ignored towards the
+		// total count, but this is a tradeoff from sending heartbeats (which enables more accurate counts between
+		// Nakama and GameSession).
+		s.PlayerCount = *s.ReportedPlayerCount
+	}
+
 	if metadata != nil {
 		if s.Metadata == nil {
 			s.Metadata = make(map[string]any)
@@ -772,6 +786,7 @@ func (fm *GameLiftFleetManager) Join(ctx context.Context, id string, userIds []s
 		}
 		obj := objects[0]
 
+		current = nil // Ensures that Reservations that have been removed are not preserved from the previously read value.
 		if err = json.Unmarshal([]byte(obj.Value), &current); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal game session with id: %s from storage: %s", id, err.Error())
 		}
