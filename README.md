@@ -304,9 +304,9 @@ The RPC IDs are namespaced with the `gamelift_<namespace>` prefix, where `<names
 ### Update RPC
 * RpcId: `gamelift_<namespace>_update_instance_info`
 
-This RPC should be invoked any time a player connects or disconnects from the Game Session, and periodically as a [heartbeat](#heartbeats), passing the Nakama user IDs of all the players currently connected to it in `connected_user_ids`. These are the player IDs of the Player Sessions created by `Join`, which the Game Session gets from the Server SDK when it accepts them. The Game Session's [player count](#player-counts) is set to the number of connected users, plus the users that joined but aren't connected yet. If `connected_user_ids` isn't set, the player count is left unchanged.
+This RPC should be invoked any time a player connects or disconnects from the Game Session, and periodically as a [heartbeat](#heartbeats), passing the Nakama user IDs of all the players currently connected to it in `connected_user_ids`. These are the player IDs of the Player Sessions created by `Join`, which the Game Session gets from the Server SDK when it accepts them. The Game Session's [player count](#player-counts) is set to the number of connected users, plus the users that joined but aren't connected yet. An empty `connected_user_ids` list means no users are connected. If `connected_user_ids` isn't set, the last reported connected users are kept.
 
-The deprecated `player_count` field is still accepted when `connected_user_ids` isn't set. Since the connected users aren't known, joined users are counted separately until they expire.
+The deprecated `player_count` field is still accepted when `connected_user_ids` isn't set. It should include all the players currently connected to the Game Session.
 
 Start invoking the RPC, including heartbeats, only after the Game Session has called the Server SDK's `ActivateGameSession`. Until then GameLift reports it as `ACTIVATING`, and updates may be ignored as the Game Session isn't active yet.
 
