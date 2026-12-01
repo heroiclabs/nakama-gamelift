@@ -273,6 +273,9 @@ func InitModule(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runti
 }
 ```
 
+### Storage migration
+Earlier versions stored Game Sessions in the `_gamelift_instances` storage collection. Storage is now namespaced: `gamelift_instances` for a Fleet Manager registered with `RegisterFleetManager()`, and `gamelift_<namespace>_instances` for one registered with `RegisterFleetManagerByName()`. On startup, the Fleet Manager deletes the objects of the old collection.
+
 ## Quickstart
 If you wish to start a new Nakama Go runtime plugin project using the Fleet Manager simply clone this project:
 ```bash

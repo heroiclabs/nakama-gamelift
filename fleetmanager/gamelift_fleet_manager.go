@@ -31,6 +31,9 @@ const (
 	RpcIdDeleteInstanceInfoLegacy = "delete_instance_info"
 )
 
+// Deprecated storage collection used before storage was namespaced. Its objects are deleted on startup.
+const StorageGameLiftInstancesCollectionLegacy = "_gamelift_instances"
+
 var (
 	StorageGameLiftIndex = func(namespace string) string {
 		if namespace == "" {
@@ -172,6 +175,13 @@ func (fm *GameLiftFleetManager) Init(initializer runtime.Initializer, nk runtime
 	// The sync worker only needs to run on a single node of the cluster.
 	if fm.cfg.nakamaNode == "nakama" || fm.cfg.nakamaNode == "nakama-0" {
 		go fm.syncInstancesWorker()
+
+		go func() {
+			fm.logger.Info("deleting legacy gamelift storage collection")
+			if err := fm.deleteLegacyStorage(fm.ctx); err != nil {
+				fm.logger.WithField("error", err.Error()).Error("failed to delete legacy gamelift storage collection")
+			}
+		}()
 	}
 
 	fm.logger.WithField("namespace", namespace).Info("GameLift Fleet Manager initialized")
@@ -515,6 +525,42 @@ func (fm *GameLiftFleetManager) listDbGameSessions(ctx context.Context) ([]*runt
 	}
 
 	return instances, nil
+}
+
+// deleteLegacyStorage deletes the game sessions and placements stored in the legacy storage collection. They aren't
+// migrated, as the sync worker stores the active game sessions in the new collection anyway.
+func (fm *GameLiftFleetManager) deleteLegacyStorage(ctx context.Context) error {
+	deleted := 0
+	cursor := ""
+	for {
+		objects, nextCursor, err := fm.nk.StorageList(ctx, "", "", StorageGameLiftInstancesCollectionLegacy, 1_000, cursor)
+		if err != nil {
+			return fmt.Errorf("failed to list legacy storage collection: %s", err.Error())
+		}
+
+		if len(objects) > 0 {
+			deletes := make([]*runtime.StorageDelete, 0, len(objects))
+			for _, obj := range objects {
+				deletes = append(deletes, &runtime.StorageDelete{
+					Collection: StorageGameLiftInstancesCollectionLegacy,
+					Key:        obj.Key,
+				})
+			}
+			if err = fm.nk.StorageDelete(ctx, deletes); err != nil {
+				return fmt.Errorf("failed to delete legacy storage objects: %s", err.Error())
+			}
+			deleted += len(deletes)
+		}
+
+		if nextCursor == "" {
+			break
+		}
+		cursor = nextCursor
+	}
+
+	fm.logger.WithField("deleted", deleted).Info("deleted legacy gamelift storage collection")
+
+	return nil
 }
 
 func (fm *GameLiftFleetManager) getDbGameSessions(ctx context.Context, ids []string) ([]*storageInstanceInfo, error) {
